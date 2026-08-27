@@ -76,11 +76,14 @@ def main():
         "--collect-all=boto3",
         "--collect-all=botocore",
         
-        # Add .env file if it exists
-        "--add-data", ".,.",  # Include current directory files
-        
         str(script),
     ]
+
+    # Add .env file as data only if it exists (uses OS-correct path separator:
+    # ';' on Windows, ':' on POSIX). Insert before the script argument.
+    env_file = Path(".env")
+    if env_file.exists():
+        cmd.insert(-1, f"--add-data={env_file}{os.pathsep}.")
     
     result = subprocess.run(cmd, capture_output=False)
     
