@@ -1,0 +1,193 @@
+---
+- name: Deploy Batch Anomaly Report Generator on Windows Server
+  hosts: windows_servers
+  gather_facts: yes
+  
+  vars:
+    install_dir: "C:\\BatchAnomalyReporter"
+    app_name: "batch-anomaly-report"
+    odbc_download_url: "https://go.microsoft.com/fwlink/?linkid=2249006"
+    odbc_installer: "C:\\Temp\\msodbcsql.msi"
+    dist_source: "dist/"  # Relative to playbook directory
+  
+  tasks:
+    # === Step 1: Install ODBC Driver 17 ===
+    - name: Create temp directory
+      win_file:
+        path: C:\Temp
+        state: directory
+    
+    - name: Check if ODBC Driver 17 is installed
+      win_shell: |
+        Get-OdbcDriver | Select-Object -ExpandProperty Name | findstr "ODBC Driver 17"
+      register: odbc_check
+      failed_when: false
+      changed_when: false
+    
+    - name: Download ODBC Driver 17
+      win_get_url:
+        url: "{{ odbc_download_url }}"
+        dest: "{{ odbc_installer }}"
+      when: odbc_check.rc != 0
+    
+    - name: Install ODBC Driver 17 (this may take 5-10 minutes)
+      win_shell: |
+        msiexec.exe /i "{{ odbc_installer }}" /qn ADDLOCAL=all IACCEPTMSODBCSQLLICENSETERMS=YES
+        # Wait for installation to complete
+        Start-Sleep -Seconds 30
+      when: odbc_check.rc != 0
+    
+    - name: Verify ODBC Driver installation
+      win_shell: |
+        Get-OdbcDriver | Select-Object -ExpandProperty Name | findstr "ODBC Driver 17"
+      register: odbc_verify
+      failed_when: odbc_verify.rc != 0
+    
+    - name: ODBC Driver installed successfully
+      debug:
+        msg: "ODBC Driver 17 is ready"
+    
+    # === Step 2: Create installation directory ===
+    - name: Create installation directory
+      win_file:
+        path: "{{ install_dir }}"
+        state: directory
+    
+    - name: Create log directory
+      win_file:
+        path: "C:\\Logs\\BatchAnomalyReporter"
+        state: directory
+    
+    # === Step 3: Copy executable and dependencies ===
+    - name: Copy executable and all dependencies
+      win_copy:
+        src: "{{ dist_source }}"
+        dest: "{{ install_dir }}\\"
+        directory_mode: yes
+      register: app_copy
+    
+    - name: Copy .env.example
+      win_copy:
+        src: ".env.example"
+        dest: "{{ install_dir }}\\.env.example"
+    
+    # === Step 4: Deploy configuration ===
+    - name: Check if .env already exists
+      win_stat:
+        path: "{{ install_dir }}\\.env"
+      register: env_stat
+    
+    - name: Create .env from template (only if not exists)
+      win_copy:
+        content: |
+          # === DATABASE CONFIGURATION ===
+          DB_HOST={{ db_host | default('your-mssql-server.local') }}
+          DB_PORT={{ db_port | default('1433') }}
+          DB_USER={{ db_user | default('sa') }}
+          DB_PASSWORD={{ db_password | default('ChangeMe!') }}
+          DB_NAME={{ db_name | default('archivedb') }}
+          DB_TIMEOUT=15
+          DB_ENCRYPTED=yes
+          
+          # === AWS CONFIGURATION ===
+          REPORT_BUCKET={{ report_bucket | default('your-s3-bucket') }}
+          REPORT_PREFIX=reports/batch-anomaly
+          AWS_REGION={{ aws_region | default('us-west-2') }}
+          
+          # === EMAIL CONFIGURATION ===
+          SES_SENDER={{ ses_sender | default('reports@example.com') }}
+          EMAIL_TO={{ email_to | default('team@example.com') }}
+          
+          # === SMTP CONFIGURATION (SES) ===
+          SMTP_HOST={{ smtp_host | default('email-smtp.us-west-2.amazonaws.com') }}
+          SMTP_PORT=587
+          SMTP_USER={{ smtp_user | default('your-ses-smtp-user') }}
+          SMTP_PASSWORD={{ smtp_password | default('your-ses-smtp-password') }}
+        dest: "{{ install_dir }}\\.env"
+      when: not env_stat.stat.exists
+      register: env_created
+    
+    - name: Notify about .env configuration
+      debug:
+        msg: |
+          ⚠️  .env file has been created at: {{ install_dir }}\.env
+          Please edit it with actual configuration values before running the application.
+          Edit with: notepad "{{ install_dir }}\.env"
+      when: env_created.changed
+    
+    # === Step 5: Test executable ===
+    - name: Test executable (show help)
+      win_shell: |
+        & "{{ install_dir }}\\{{ app_name }}.exe" --help
+      register: exe_test
+      failed_when: false
+    
+    - name: Executable test result
+      debug:
+        msg: "{{ exe_test.stdout_lines }}"
+    
+    # === Step 6: Create Windows Task Scheduler job (optional) ===
+    - name: Create scheduled task for daily reports
+      win_scheduled_task:
+        name: "Batch Anomaly Report Daily"
+        description: "Run batch anomaly report every day at 6 AM"
+        state: present
+        actions:
+          - path: "{{ install_dir }}\\{{ app_name }}.exe"
+            arguments: "--period yesterday"
+            working_directory: "{{ install_dir }}"
+        triggers:
+          - type: daily
+            start_boundary: "2024-01-01T06:00:00"
+        principal:
+          user_id: "NT AUTHORITY\\SYSTEM"
+          run_level: "highest"
+            enabled: yes
+      register: scheduled_task
+    
+    - name: Start scheduled task (test run)
+      win_shell: |
+        Start-ScheduledTask -TaskName "Batch Anomaly Report Daily"
+        Start-Sleep -Seconds 5
+        Get-ScheduledTaskInfo -TaskName "Batch Anomaly Report Daily"
+      register: task_status
+      changed_when: false
+    
+    - name: Scheduled task status
+      debug:
+        msg: "{{ task_status.stdout }}"
+    
+    # === Step 7: Create desktop shortcut ===
+    - name: Create desktop shortcut
+      win_shell: |
+        $WshShell = New-Object -ComObject WScript.Shell
+        $lnk = $WshShell.CreateShortcut("$env:Public\Desktop\Batch Anomaly Report.lnk")
+        $lnk.TargetPath = "{{ install_dir }}\\{{ app_name }}.exe"
+        $lnk.WorkingDirectory = "{{ install_dir }}"
+        $lnk.IconLocation = "{{ install_dir }}\\{{ app_name }}.exe"
+        $lnk.Save()
+    
+    # === Final Summary ===
+    - name: Installation complete - Summary
+      debug:
+        msg: |
+          ✅ INSTALLATION COMPLETE
+          
+          📁 Installation Directory: {{ install_dir }}
+          
+          🔧 Next Steps:
+            1. Edit configuration: notepad "{{ install_dir }}\.env"
+            2. Test: & "{{ install_dir }}\{{ app_name }}.exe" --help
+            3. Run: & "{{ install_dir }}\{{ app_name }}.exe" --period today
+          
+          ⏰ Scheduled Task:
+            - Created: "Batch Anomaly Report Daily"
+            - Schedule: Daily at 6:00 AM
+            - Status: Check Task Scheduler (taskschd.msc)
+          
+          📝 Log Location: C:\Logs\BatchAnomalyReporter
+          
+          🐛 Troubleshooting:
+            - ODBC Driver: Get-OdbcDriver | Select-Object Name | findstr "17"
+            - Database: sqlcmd -S {{ db_host }} -U {{ db_user }}
+            - Logs: Check "{{ install_dir }}" output
